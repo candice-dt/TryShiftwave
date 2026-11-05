@@ -1,15 +1,27 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { EmptyState } from './components/EmptyState'
 import { LocationCard } from './components/LocationCard'
 import { MapCanvas, type MapFocus } from './components/MapCanvas'
 import { SearchBar } from './components/SearchBar'
 import { WaveMark } from './components/WaveMark'
+import {
+  noneWithinLabel,
+  nothingNearbyBody,
+  placesNearLabel,
+  visitorCopy,
+} from './copy/visitor'
 import { feedVisitorMessage } from './data/feedCopy'
 import { loadLocations, type FeedStatus } from './data/load'
-import { formatAddress } from './data/parse'
-import { milesBetween, prefersReducedMotion } from './geo/distance'
-import { geocodeQuery, reverseGeocode } from './geo/geocode'
-import { statesMatch } from './geo/states'
+import {
+  distanceUnit,
+  prefersReducedMotion,
+  radiusInMiles,
+  rankByDistance,
+  type DistanceUnit,
+} from './geo/distance'
+import { geocodeSearch, reverseGeocode } from './geo/geocode'
+import { currentPositionOptions } from './geo/locate'
+import { selectPlaces } from './geo/nearby'
 import { readEmbedMode } from './embed'
 import {
   DEFAULT_RADIUS_MILES,
@@ -30,11 +42,23 @@ export function App() {
   const [error, setError] = useState<string | null>(null)
   const [query, setQuery] = useState('')
   const [origin, setOrigin] = useState<GeocodeResult | null>(null)
+  const [choices, setChoices] = useState<GeocodeResult[] | null>(null)
+  const [choiceQuery, setChoiceQuery] = useState('')
   const [radius, setRadius] = useState(DEFAULT_RADIUS_MILES)
   const [selectedId, setSelectedId] = useState<string | null>(null)
+  const [popupId, setPopupId] = useState<string | null>(null)
   const [hoveredId, setHoveredId] = useState<string | null>(null)
-  const [focus, setFocus] = useState<MapFocus>({ type: 'us' })
+  const [focus, setFocus] = useState<MapFocus>({ type: 'world' })
   const [geoNote, setGeoNote] = useState<string | null>(null)
+  const searchSeq = useRef(0)
+  const locateSeq = useRef(0)
+  const originKey = origin ? `${origin.lat.toFixed(4)},${origin.lng.toFixed(4)},${origin.label}` : ''
+  const [seenOrigin, setSeenOrigin] = useState(originKey)
+  if (originKey !== seenOrigin) {
+    setSeenOrigin(originKey)
+    setSelectedId(null)
+    setPopupId(null)
+  }
 
   useEffect(() => {
     let cancelled = false
@@ -68,62 +92,61 @@ export function App() {
     if (!origin) {
       return places.map((place) => ({ ...place, distanceMiles: null }))
     }
-    return places
-      .map((place) => ({
-        ...place,
-        distanceMiles: milesBetween(origin, place),
-      }))
-      .sort((a, b) => (a.distanceMiles ?? 0) - (b.distanceMiles ?? 0))
+    return rankByDistance(origin, places)
   }, [places, origin])
 
-  const nearby = useMemo(() => {
-    if (!origin) return []
-    if (origin.kind === 'state' && origin.state) {
-      const inState = ranked.filter((place) => matchesState(place, origin.state))
-      if (inState.length) return inState
-    }
-    return ranked.filter(
-      (place) => place.distanceMiles != null && place.distanceMiles <= radius,
-    )
-  }, [origin, ranked, radius])
+  const unit: DistanceUnit = origin ? distanceUnit(origin.countryCode) : 'mi'
+  const radiusMiles = radiusInMiles(radius, unit)
+
+  const selection = useMemo(() => {
+    if (!origin) return { places: [] as RankedLocation[], regionWide: false }
+    return selectPlaces(origin, ranked, radiusMiles)
+  }, [origin, ranked, radiusMiles])
+  const nearby = selection.places
+  const regionWide = selection.regionWide
 
   const closestFallback = ranked.slice(0, 3)
   const emptyNearby = Boolean(origin) && nearby.length === 0 && placesReady && places.length > 0
-  const list = emptyNearby ? closestFallback : nearby
+  const list = useMemo(() => {
+    const base = emptyNearby ? closestFallback : nearby
+    if (!selectedId || base.some((place) => place.id === selectedId)) return base
+    const selected = ranked.find((place) => place.id === selectedId)
+    return selected ? [selected, ...base] : base
+  }, [closestFallback, emptyNearby, nearby, ranked, selectedId])
   const showingResults = origin !== null
 
   useEffect(() => {
     if (!origin) {
-      setFocus({ type: 'us' })
+      setFocus({ type: 'world' })
       setSelectedId(null)
       return
     }
-    const scored = places
-      .map((place) => ({ place, distance: milesBetween(origin, place) }))
-      .sort((a, b) => a.distance - b.distance)
-    const matches =
-      origin.kind === 'state' && origin.state
-        ? scored.filter((row) => matchesState(row.place, origin.state))
-        : scored.filter((row) => row.distance <= radius)
-    const pool = matches.length ? matches : scored.slice(0, 3)
+    const matches = selectPlaces(origin, ranked, radiusMiles).places
+    const pool = matches.length ? matches : ranked.slice(0, 3)
     setFocus({
       type: 'fit',
-      coords: [origin, ...pool.map((row) => row.place)],
+      coords: [origin, ...pool],
     })
+    setPopupId(null)
     setSelectedId((current) => {
-      if (current && pool.some((row) => row.place.id === current)) return current
-      return matches[0]?.place.id ?? pool[0]?.place.id ?? null
+      if (current && pool.some((place) => place.id === current)) return current
+      return matches[0]?.id ?? pool[0]?.id ?? null
     })
-  }, [origin, places, radius])
+  }, [origin, ranked, radiusMiles])
 
   useEffect(() => {
     if (!selectedId) return
-    const node = document.getElementById(`place-${selectedId}`)
-    node?.scrollIntoView({
+    const behavior = prefersReducedMotion() ? 'auto' : 'smooth'
+    const phone = window.matchMedia('(max-width: 767px)').matches
+    if (popupId && phone) {
+      document.getElementById('finder-map')?.scrollIntoView({ block: 'nearest', behavior })
+      return
+    }
+    document.getElementById(`place-${selectedId}`)?.scrollIntoView({
       block: 'nearest',
-      behavior: prefersReducedMotion() ? 'auto' : 'smooth',
+      behavior,
     })
-  }, [selectedId])
+  }, [selectedId, popupId])
 
   useEffect(() => {
     if (!origin) return
@@ -136,53 +159,87 @@ export function App() {
   async function runSearch(text: string) {
     const q = text.trim()
     if (!q) return
+    const seq = ++searchSeq.current
+    locateSeq.current += 1
     setStatus('searching')
     setError(null)
     setGeoNote(null)
-    const result = await geocodeQuery(q)
+    const found = await geocodeSearch(q)
+    if (seq !== searchSeq.current) return
     setStatus('ready')
-    if (!result) {
-      setError('We couldn’t find that place. Try a US ZIP, city, or street address.')
+    if (!found) {
+      setChoices(null)
+      setError(visitorCopy.searchMiss)
       return
     }
-    applyOrigin(result)
+    if (found.type === 'choices') {
+      setChoices(found.choices)
+      setChoiceQuery(found.query)
+      setOrigin(null)
+      setSelectedId(null)
+      setPopupId(null)
+      setError(null)
+      return
+    }
+    setChoices(null)
+    applyOrigin(found.place)
   }
 
   function applyOrigin(result: GeocodeResult) {
+    setChoices(null)
+    setPopupId(null)
     setOrigin(result)
     setQuery(result.label)
+  }
+
+  function pickChoice(place: GeocodeResult) {
+    searchSeq.current += 1
+    locateSeq.current += 1
+    setStatus('ready')
+    applyOrigin(place)
   }
 
   async function useMyLocation() {
     setGeoNote(null)
     setError(null)
     if (!('geolocation' in navigator)) {
-      setGeoNote('This browser can’t share a location. Search a ZIP or city instead.')
+      setGeoNote(visitorCopy.geoUnsupported)
       return
     }
     if (!window.isSecureContext) {
-      setGeoNote('Location needs a secure (https) connection. Search a ZIP instead.')
+      setGeoNote(visitorCopy.geoInsecure)
       return
     }
+    const seq = ++locateSeq.current
+    searchSeq.current += 1
     setStatus('locating')
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
+        if (seq !== locateSeq.current) return
         const { latitude: lat, longitude: lng } = pos.coords
-        const label = await reverseGeocode(lat, lng)
+        const place = await reverseGeocode(lat, lng)
+        if (seq !== locateSeq.current) return
         setStatus('ready')
-        applyOrigin({ lat, lng, label, kind: 'geolocation' })
+        applyOrigin({
+          lat,
+          lng,
+          label: place.label,
+          kind: 'geolocation',
+          countryCode: place.countryCode,
+        })
       },
       (err) => {
+        if (seq !== locateSeq.current) return
         setStatus('ready')
         if (err.code === err.PERMISSION_DENIED) {
-          setGeoNote('Location permission is off — search a ZIP or city instead.')
+          setGeoNote(visitorCopy.geoDenied)
         } else if (err.code === err.TIMEOUT) {
-          setGeoNote('Location timed out. Try again, or search a ZIP.')
+          setGeoNote(visitorCopy.geoTimeout)
         } else {
-          setGeoNote('We couldn’t read your location. Try a city or ZIP.')
+          setGeoNote(visitorCopy.geoFailed)
         }
       },
-      { enableHighAccuracy: false, timeout: 8000, maximumAge: 120000 },
+      currentPositionOptions,
     )
   }
 
@@ -190,22 +247,29 @@ export function App() {
     const place = places.find((row) => row.id === id)
     if (!place) return
     setSelectedId(id)
+    setPopupId(id)
     setFocus({ type: 'pin', coord: place })
   }
 
   function resetView() {
+    searchSeq.current += 1
+    locateSeq.current += 1
     setOrigin(null)
     setSelectedId(null)
+    setPopupId(null)
     setError(null)
     setGeoNote(null)
+    setChoices(null)
+    setChoiceQuery('')
     setQuery('')
-    setFocus({ type: 'us' })
+    setFocus({ type: 'world' })
+    setStatus((current) => (current === 'searching' || current === 'locating' ? 'ready' : current))
   }
 
   const resultLabel = origin
     ? emptyNearby
-      ? `No try-spots within ${radius} miles of ${origin.label}`
-      : `${nearby.length} try-spot${nearby.length === 1 ? '' : 's'} near ${origin.label}`
+      ? noneWithinLabel(radius, origin.label, unit)
+      : placesNearLabel(nearby.length, origin.label)
     : ''
 
   return (
@@ -233,8 +297,10 @@ export function App() {
           locating={status === 'locating'}
           error={error}
           geoNote={geoNote}
-          resultLabel={!placesReady ? 'Loading try-spots…' : resultLabel}
+          resultLabel={!placesReady ? visitorCopy.loadingPlaces : resultLabel}
           radius={radius}
+          unit={unit}
+          regionWide={regionWide}
           onRadius={setRadius}
           feedStatus={feedStatus}
           noQualified={placesReady && feedStatus === 'ok' && places.length === 0}
@@ -246,9 +312,10 @@ export function App() {
           selectedId={selectedId}
           hoveredId={hoveredId}
           focus={focus}
+          popupId={popupId}
           onSelect={selectFromList}
           onHover={setHoveredId}
-          onSelectPin={setSelectedId}
+          onPopupClose={() => setPopupId(null)}
         />
       ) : (
         <LandingView
@@ -261,6 +328,9 @@ export function App() {
           locating={status === 'locating'}
           error={error}
           geoNote={geoNote}
+          choices={choices}
+          choiceQuery={choiceQuery}
+          onPickChoice={pickChoice}
           feedStatus={feedStatus}
         />
       )}
@@ -273,11 +343,7 @@ function LiveListBanner() {
     <div className="live-banner">
       <p className="mx-auto flex max-w-[1100px] items-start gap-2.5 px-5 py-2 text-[0.8rem] leading-snug text-ink-soft sm:gap-3 sm:py-2.5 sm:text-sm md:px-8">
         <span className="mt-1 inline-block h-2 w-2 shrink-0 rounded-full bg-energy" />
-        <span>
-          <strong className="font-semibold text-ink">Live partner list.</strong> Qualified public
-          try-spots from the partner sheet. Hours are listed when published. Some pins are
-          city-level until a street address is added.
-        </span>
+        <span>{visitorCopy.banner}</span>
       </p>
     </div>
   )
@@ -293,6 +359,9 @@ type LandingViewProps = {
   locating: boolean
   error: string | null
   geoNote: string | null
+  choices: GeocodeResult[] | null
+  choiceQuery: string
+  onPickChoice: (place: GeocodeResult) => void
   feedStatus: FeedStatus | 'loading'
 }
 
@@ -308,6 +377,9 @@ function LandingView({
   locating,
   error,
   geoNote,
+  choices,
+  choiceQuery,
+  onPickChoice,
   feedStatus,
 }: LandingViewProps) {
   return (
@@ -338,8 +410,13 @@ function LandingView({
             onUseLocation={onUseLocation}
             searching={searching}
             locating={locating}
+            voice={!embed}
           />
         </div>
+
+        {choices && choices.length > 0 && (
+          <ChoiceList query={choiceQuery} choices={choices} onPick={onPickChoice} />
+        )}
 
         {(error || geoNote || feedVisitorMessage(feedStatus)) && (
           <p className="mt-5 max-w-md text-sm text-ink-soft" role="status">
@@ -348,8 +425,9 @@ function LandingView({
         )}
       </main>
 
-      <footer className="standalone-footer px-5 py-6 text-center text-sm text-ink-faint">
-        Pins are qualified public try-spots only — not every purchaser.
+      <footer className="standalone-footer px-5 py-6 text-center text-sm text-ink-soft">
+        <p>{visitorCopy.footer}</p>
+        <OsmCredit className="mt-2" />
       </footer>
     </div>
   )
@@ -368,6 +446,8 @@ type ResultsViewProps = {
   geoNote: string | null
   resultLabel: string
   radius: number
+  unit: DistanceUnit
+  regionWide: boolean
   onRadius: (miles: number) => void
   feedStatus: FeedStatus | 'loading'
   noQualified: boolean
@@ -380,8 +460,9 @@ type ResultsViewProps = {
   hoveredId: string | null
   focus: MapFocus
   onSelect: (id: string) => void
+  popupId: string | null
   onHover: (id: string | null) => void
-  onSelectPin: (id: string) => void
+  onPopupClose: () => void
 }
 
 function ResultsView({
@@ -397,6 +478,8 @@ function ResultsView({
   geoNote,
   resultLabel,
   radius,
+  unit,
+  regionWide,
   onRadius,
   feedStatus,
   noQualified,
@@ -409,8 +492,9 @@ function ResultsView({
   hoveredId,
   focus,
   onSelect,
+  popupId,
   onHover,
-  onSelectPin,
+  onPopupClose,
 }: ResultsViewProps) {
   return (
     <>
@@ -446,6 +530,7 @@ function ResultsView({
             onUseLocation={onUseLocation}
             searching={searching}
             locating={locating}
+            voice={!embed}
           />
         </div>
       </header>
@@ -456,20 +541,24 @@ function ResultsView({
             <h2 className="font-display text-[1.45rem] font-semibold leading-[1.3] tracking-normal text-ink sm:text-[1.7rem]">
               {resultLabel}
             </h2>
-            <div className="mt-3 flex flex-wrap items-center gap-1.5">
-              <span className="mr-1 text-sm text-ink-faint">Within</span>
-              {NEARBY_RADIUS_OPTIONS.map((miles) => (
-                <button
-                  key={miles}
-                  type="button"
-                  className="radius-chip focus-ring"
-                  onClick={() => onRadius(miles)}
-                  aria-pressed={radius === miles}
-                >
-                  {miles} mi
-                </button>
-              ))}
-            </div>
+            {regionWide ? (
+              <p className="mt-3 text-sm text-ink-soft">{visitorCopy.regionDistances}</p>
+            ) : (
+              <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                <span className="mr-1 text-sm text-ink-soft">Within</span>
+                {NEARBY_RADIUS_OPTIONS.map((miles) => (
+                  <button
+                    key={miles}
+                    type="button"
+                    className="radius-chip focus-ring"
+                    onClick={() => onRadius(miles)}
+                    aria-pressed={radius === miles}
+                  >
+                    {miles} {unit}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
 
           {(error || geoNote) && (
@@ -480,21 +569,18 @@ function ResultsView({
 
           {feedStatus === 'unavailable' && (
             <EmptyState
-              title="Try-spot list didn’t load"
+              title={visitorCopy.listFailedTitle}
               body={feedVisitorMessage('unavailable') ?? ''}
             />
           )}
 
           {feedStatus === 'empty' && (
-            <EmptyState
-              title="No public try-spots listed"
-              body={feedVisitorMessage('empty') ?? ''}
-            />
+            <EmptyState title={visitorCopy.noPlacesTitle} body={feedVisitorMessage('empty') ?? ''} />
           )}
 
           {feedStatus === 'invalid' && (
             <EmptyState
-              title="Try-spot list couldn’t be read"
+              title={visitorCopy.listUnreadableTitle}
               body={feedVisitorMessage('invalid') ?? ''}
             />
           )}
@@ -502,21 +588,18 @@ function ResultsView({
           {emptyNearby && (
             <div className="mb-4">
               <EmptyState
-                title="Nothing public nearby — yet"
-                body={`We don’t have a qualified try-spot within ${radius} miles of ${originLabel}. These are the closest qualified locations on the live partner list.`}
+                title={visitorCopy.nothingNearbyTitle}
+                body={nothingNearbyBody(radius, originLabel ?? 'there', unit)}
               />
             </div>
           )}
 
           {noQualified && (
-            <EmptyState
-              title="No qualified locations"
-              body="Every public pin must be a qualified, public-facing try-spot with demo consent. Appointment-only partners are listed; excluded spots are not."
-            />
+            <EmptyState title={visitorCopy.noPlacesTitle} body={visitorCopy.noPlacesBody} />
           )}
 
           {emptyNearby && (
-            <p className="mb-2 text-sm font-medium text-ink-faint">Closest try-spots</p>
+            <p className="mb-2 text-sm font-medium text-ink-soft">{visitorCopy.closestHeading}</p>
           )}
 
           <ul className="place-list place-panel">
@@ -524,6 +607,8 @@ function ResultsView({
               <li key={place.id}>
                 <LocationCard
                   place={place}
+                  origin={origin}
+                  unit={unit}
                   active={place.id === selectedId}
                   onSelect={() => onSelect(place.id)}
                   onHover={onHover}
@@ -533,36 +618,74 @@ function ResultsView({
           </ul>
         </section>
 
-        <section className="results-map order-1 min-h-[220px] min-w-0 overflow-hidden h-[36vh] sm:h-[42vh] sm:min-h-[280px] md:sticky md:top-32 md:order-2 md:h-[calc(100dvh-9.5rem)] md:min-h-[28rem] md:aspect-auto">
+        <section id="finder-map" className="results-map order-1 min-h-[220px] min-w-0 overflow-hidden h-[36vh] sm:h-[42vh] sm:min-h-[280px] md:sticky md:top-32 md:order-2 md:h-[calc(100dvh-9.5rem)] md:min-h-[28rem] md:aspect-auto">
           <MapCanvas
             locations={ranked}
             origin={origin}
+            unit={unit}
             selectedId={selectedId}
             hoveredId={hoveredId}
             focus={focus}
-            onSelect={onSelectPin}
+            popupId={popupId}
+            onSelect={onSelect}
             onHover={onHover}
+            onPopupClose={onPopupClose}
           />
         </section>
       </main>
 
       <footer className="results-footer border-t border-line">
-        <div className="mx-auto flex max-w-[1100px] flex-col gap-2 px-5 py-8 text-sm text-ink-faint md:flex-row md:items-center md:justify-between md:px-8">
-          <p>Pins are qualified public try-spots only — not every purchaser.</p>
-          {!embed && (
-            <p>
-              Map {origin ? `centered on ${origin.label}` : 'of the United States'} · {ranked.length}{' '}
-              listed
-            </p>
-          )}
+        <div className="mx-auto flex max-w-[1100px] flex-col gap-2 px-5 py-8 text-sm text-ink-soft md:flex-row md:items-center md:justify-between md:px-8">
+          <p>{visitorCopy.footer}</p>
+          <OsmCredit />
         </div>
       </footer>
     </>
   )
 }
 
-function matchesState(place: LocationRecord, state?: string): boolean {
-  if (!state) return false
-  if (statesMatch(place.state, state)) return true
-  return formatAddress(place).toLowerCase().includes(state.trim().toLowerCase())
+function OsmCredit({ className = '' }: { className?: string }) {
+  return (
+    <p className={className}>
+      Map and place search data{' '}
+      <a
+        className="focus-ring rounded-sm underline decoration-line underline-offset-4 hover:text-ink"
+        href="https://www.openstreetmap.org/copyright"
+        target="_blank"
+        rel="noopener noreferrer"
+      >
+        © OpenStreetMap contributors
+      </a>
+    </p>
+  )
+}
+
+function ChoiceList({
+  query,
+  choices,
+  onPick,
+}: {
+  query: string
+  choices: GeocodeResult[]
+  onPick: (place: GeocodeResult) => void
+}) {
+  return (
+    <div className="mt-5 w-full max-w-full text-left" role="group" aria-labelledby="code-choices-label">
+      <p id="code-choices-label" className="text-sm text-ink-soft" role="status">
+        {visitorCopy.codeChoices(query)}
+      </p>
+      <div className="mt-3 flex max-h-64 max-w-full flex-wrap gap-1.5 overflow-y-auto">
+        {choices.map((place) => (
+          <button
+            key={`${place.countryCode ?? place.country}-${place.lat}-${place.lng}`}
+            type="button"
+            className="radius-chip focus-ring max-w-full whitespace-normal text-left"
+            onClick={() => onPick(place)}
+          >
+            {place.label}
+          </button>
+        ))}
+      </div>
+    </div>
+  )
 }
