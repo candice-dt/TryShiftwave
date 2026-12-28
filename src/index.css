@@ -574,7 +574,8 @@ html.embed .live-banner {
 
 .sw-pin {
   --pin-fill: var(--color-energy);
-  position: relative;
+  /* Must stay absolute: the map library places each pin from the map's top-left corner. */
+  position: absolute;
   width: 28px;
   height: 28px;
   border: 0;
@@ -582,11 +583,8 @@ html.embed .live-banner {
   color: var(--pin-fill);
   background: transparent;
   cursor: pointer;
-  transform: translateY(-4px);
   filter: drop-shadow(0 2px 3px rgb(60 59 59 / 0.16));
-  transition:
-    transform 180ms var(--ease-out),
-    filter 180ms var(--ease-out);
+  transition: filter 180ms var(--ease-out);
 }
 
 .sw-pin--clinic,
@@ -704,6 +702,7 @@ html.embed .live-banner {
 }
 
 .place-facts__phone,
+.place-facts__website,
 .place-facts__email {
   color: var(--color-ink);
   text-decoration: underline;
@@ -712,6 +711,7 @@ html.embed .live-banner {
 }
 
 .place-facts__phone:hover,
+.place-facts__website:hover,
 .place-facts__email:hover,
 .directions-link:hover {
   color: var(--color-energy);

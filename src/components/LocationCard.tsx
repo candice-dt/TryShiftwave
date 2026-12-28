@@ -20,7 +20,7 @@ type LocationCardProps = {
 }
 
 export function LocationCard({ place, origin, active, onSelect, onHover, unit }: LocationCardProps) {
-  const visitLabel = visitModelLabel(place.visitModel)
+  const visitLabel = visitModelLabel(place.visitModel, Boolean(place.phone))
 
   return (
     <article

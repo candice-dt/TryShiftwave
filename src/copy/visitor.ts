@@ -30,6 +30,7 @@ export const visitorCopy = {
   footer: 'These are public places to try Shiftwave. Not every purchaser is listed.',
   addressLabel: 'Address',
   directions: 'Directions',
+  website: 'Website',
   placesHere: (count: number) =>
     count === 1 ? '1 place at this pin' : `${count} places at this pin`,
 } as const
