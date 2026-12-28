@@ -24,6 +24,7 @@ export function PlaceFacts({
 }: PlaceFactsProps) {
   const lines = addressLines(place)
   const directions = directionsHref(place, { origin })
+  const websiteHref = /^https?:\/\//i.test(place.website) ? place.website : ''
   const phoneHref = place.phone ? telHref(place.phone) : ''
 
   return (
@@ -66,11 +67,22 @@ export function PlaceFacts({
         {visitorCopy.directions}
       </a>
 
-      {(phoneHref || place.email || hasListedHours(place.hours)) && (
+      {(phoneHref || websiteHref || place.email || hasListedHours(place.hours)) && (
         <div className="place-facts__meta">
           {phoneHref && (
             <a className="place-facts__phone focus-ring" href={phoneHref}>
               {place.phone}
+            </a>
+          )}
+          {websiteHref && (
+            <a
+              className="place-facts__website focus-ring"
+              href={websiteHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label={`${visitorCopy.website} for ${place.name}`}
+            >
+              {visitorCopy.website}
             </a>
           )}
           {hasListedHours(place.hours) && <p>{place.hours}</p>}
